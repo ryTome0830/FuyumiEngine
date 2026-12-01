@@ -1,0 +1,12 @@
+# .NET生成ファイル
+bin/
+obj/
+
+# メモ
+*.md
+
+# ビルドファイル
+publish/
+
+# 資料
+presentation/
