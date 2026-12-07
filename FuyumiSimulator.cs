@@ -95,6 +95,7 @@ public partial class FuyumiSimulator : Game
         _spriteBatch = new(GraphicsDevice);
         InitializeJapaneseFont();
         InitializeUiControls();
+        Window.TextInput += OnWindowTextInput;
         _pixelTexture = CreateSolidPixelTexture();
 
         ApplyWeatherPreset(_weatherPresets[1]);
@@ -115,7 +116,7 @@ public partial class FuyumiSimulator : Game
         MouseState mouseState = Mouse.GetState();
         KeyboardState keyState = Keyboard.GetState();
 
-        if (keyState.IsKeyDown(Keys.F11) && _prevKeyState.IsKeyUp(Keys.F11))
+        if (!_isNamingPreset && keyState.IsKeyDown(Keys.F11) && _prevKeyState.IsKeyUp(Keys.F11))
         {
             ToggleFullScreen();
         }

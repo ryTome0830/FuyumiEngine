@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text.Json;
 using FontStashSharp;
 using FuyumiEngine.Physics;
 using Microsoft.Xna.Framework;
@@ -60,6 +61,13 @@ public partial class FuyumiSimulator
         public const int SliderHeight = 10;
         public const int ButtonGapX = 8;
         public const int FullScreenButtonHeight = 34;
+
+        public const int CustomSectionHeaderY = 568;
+        public const int CustomListStartY = 594;
+        public const int CustomItemHeight = 44;
+        public const int CustomItemGapY = 6;
+        public const int CustomDeleteButtonWidth = 26;
+        public const int CustomScrollbarWidth = 5;
     }
 
     readonly record struct UiLayout(
@@ -69,6 +77,7 @@ public partial class FuyumiSimulator
         Rectangle LwcGraphRect,
         Rectangle PsychroGraphRect,
         Rectangle StageRect,
+        Rectangle CustomListRect,
         Vector2 MouthOrigin,
         float PixelsPerMeter,
         int LeftContentX,
@@ -79,6 +88,13 @@ public partial class FuyumiSimulator
         string Summary,
         float AmbientTempC,
         float AmbientHumPct);
+
+    readonly record struct CustomPreset(
+        string Name,
+        float AmbientTempC,
+        float AmbientHumPct,
+        float BreathVelocityMs,
+        float MouthDiameterMm);
 
     sealed class UiSlider
     {
@@ -134,6 +150,21 @@ public partial class FuyumiSimulator
     UiButton _autoRepeatButton = null!;
     UiButton _fullScreenButton = null!;
     readonly List<UiButton> _weatherPresetButtons = new();
+    readonly List<CustomPreset> _customPresets = new();
+    string _activeCustomPresetName = string.Empty;
+    float _customScrollOffset;
+
+    UiButton _addPresetButton = null!;
+    RasterizerState _scissorRasterizer = null!;
+
+    // 名前入力ダイアログ状態
+    bool _isNamingPreset;
+    string _namingBuffer = string.Empty;
+    Rectangle _modalSaveRect;
+    Rectangle _modalCancelRect;
+
+    static string CustomPresetFilePath =>
+        Path.Combine(AppContext.BaseDirectory, "fuyumi_custom_presets.json");
 
     UiSlider _velocitySlider = null!;
     UiSlider _diameterSlider = null!;
@@ -205,6 +236,10 @@ public partial class FuyumiSimulator
         int leftContentX = leftPanel.X + UiMetrics.LeftInnerPadding;
         int leftContentW = leftPanel.Width - UiMetrics.LeftInnerPadding * 2;
 
+        int fullScreenY = leftPanel.Bottom - UiMetrics.LeftInnerPadding - UiMetrics.FullScreenButtonHeight;
+        int customListH = Math.Max(52, fullScreenY - 8 - UiMetrics.CustomListStartY);
+        Rectangle customListRect = new(leftContentX, UiMetrics.CustomListStartY, leftContentW, customListH);
+
         return new UiLayout(
             leftPanel,
             topBanner,
@@ -212,6 +247,7 @@ public partial class FuyumiSimulator
             lwcGraph,
             psychroGraph,
             stageRect,
+            customListRect,
             mouthOrigin,
             pixelsPerMeter,
             leftContentX,
@@ -343,19 +379,29 @@ public partial class FuyumiSimulator
         });
         _sliders.Add(_diameterSlider);
 
-        _tempSlider = new("外気温 Ta", "℃", "F1", -15f, 30f, () => _ambientTempC, v =>
+        _tempSlider = new("外気温 Ta", "℃", "F1", -50f, 50f, () => _ambientTempC, v =>
         {
             _ambientTempC = v;
             _activeWeatherPresetName = "カスタム";
         });
         _sliders.Add(_tempSlider);
 
-        _humSlider = new("外気湿度 Ha", "%", "F0", 5f, 100f, () => _ambientHumPct, v =>
+        _humSlider = new("外気湿度 Ha", "%", "F0", 0f, 100f, () => _ambientHumPct, v =>
         {
             _ambientHumPct = v;
             _activeWeatherPresetName = "カスタム";
         });
         _sliders.Add(_humSlider);
+
+        _addPresetButton = new(
+            "+",
+            string.Empty,
+            () => _isNamingPreset,
+            OpenPresetNamingDialog);
+        _buttons.Add(_addPresetButton);
+
+        _scissorRasterizer = new RasterizerState { ScissorTestEnable = true };
+        LoadCustomPresetsFromDisk();
 
         UiLayout initialLayout = ComputeUiLayout(GraphicsDevice.Viewport.Width, GraphicsDevice.Viewport.Height);
         ApplyUiLayout(in initialLayout);
@@ -372,6 +418,7 @@ public partial class FuyumiSimulator
         _haaButton.Bounds = new Rectangle(x, UiMetrics.ModeButtonY, halfW, UiMetrics.ModeButtonHeight);
         _fuuButton.Bounds = new Rectangle(x + halfW + gapX, UiMetrics.ModeButtonY, halfW, UiMetrics.ModeButtonHeight);
         _autoRepeatButton.Bounds = new Rectangle(x, UiMetrics.AutoButtonY, fullW, UiMetrics.AutoButtonHeight);
+        _addPresetButton.Bounds = new Rectangle(x + fullW - 34, UiMetrics.CustomSectionHeaderY - 3, 34, 22);
 
         _velocitySlider.TrackRect = new Rectangle(x, UiMetrics.VelocitySliderY, fullW, UiMetrics.SliderHeight);
         _diameterSlider.TrackRect = new Rectangle(x, UiMetrics.DiameterSliderY, fullW, UiMetrics.SliderHeight);
@@ -401,11 +448,168 @@ public partial class FuyumiSimulator
         _activeWeatherPresetName = preset.Name;
     }
 
+    void OpenPresetNamingDialog()
+    {
+        _isNamingPreset = true;
+        _namingBuffer = string.Empty;
+        _isMouseExhaling = false;
+        CancelUiInteractions();
+    }
+
+    void OnWindowTextInput(object sender, TextInputEventArgs e)
+    {
+        if (!_isNamingPreset)
+        {
+            return;
+        }
+
+        if (e.Character == '\b')
+        {
+            if (_namingBuffer.Length > 0)
+            {
+                _namingBuffer = _namingBuffer[..^1];
+            }
+        }
+        else if (e.Character == '\r' || e.Character == '\n')
+        {
+            ConfirmSaveCustomPreset();
+        }
+        else if (e.Character == '\x1b')
+        {
+            _isNamingPreset = false;
+        }
+        else if (!char.IsControl(e.Character) && _namingBuffer.Length < 24)
+        {
+            _namingBuffer += e.Character;
+        }
+    }
+
+    void ConfirmSaveCustomPreset()
+    {
+        string name = _namingBuffer.Trim();
+        if (string.IsNullOrEmpty(name))
+        {
+            name = $"カスタム {_customPresets.Count + 1}";
+        }
+
+        CustomPreset preset = new(
+            name,
+            _ambientTempC,
+            _ambientHumPct,
+            _breathVelocityMs,
+            _mouthDiameterMm);
+
+        _customPresets.Add(preset);
+        _activeCustomPresetName = name;
+        _activeWeatherPresetName = name;
+        _activeBreathPresetName = name;
+        _isNamingPreset = false;
+
+        SaveCustomPresetsToDisk();
+
+        // 追加した末尾が見えるよう一番下へスクロール
+        _customScrollOffset = float.MaxValue;
+    }
+
+    void ApplyCustomPreset(CustomPreset preset)
+    {
+        _ambientTempC = preset.AmbientTempC;
+        _ambientHumPct = preset.AmbientHumPct;
+        _breathVelocityMs = preset.BreathVelocityMs;
+        _mouthDiameterMm = preset.MouthDiameterMm;
+
+        _activeCustomPresetName = preset.Name;
+        _activeWeatherPresetName = preset.Name;
+        _activeBreathPresetName = preset.Name;
+    }
+
+    void DeleteCustomPreset(int index)
+    {
+        if (index < 0 || index >= _customPresets.Count)
+        {
+            return;
+        }
+
+        if (_activeCustomPresetName == _customPresets[index].Name)
+        {
+            _activeCustomPresetName = string.Empty;
+        }
+
+        _customPresets.RemoveAt(index);
+        SaveCustomPresetsToDisk();
+    }
+
+    void SaveCustomPresetsToDisk()
+    {
+        try
+        {
+            JsonSerializerOptions options = new() { WriteIndented = true };
+            string json = JsonSerializer.Serialize(_customPresets, options);
+            File.WriteAllText(CustomPresetFilePath, json);
+        }
+        catch
+        {
+            // 書き込み権限がない環境でもアプリ自体は継続動作させる
+        }
+    }
+
+    void LoadCustomPresetsFromDisk()
+    {
+        _customPresets.Clear();
+        try
+        {
+            if (!File.Exists(CustomPresetFilePath))
+            {
+                return;
+            }
+
+            string json = File.ReadAllText(CustomPresetFilePath);
+            List<CustomPreset> loaded = JsonSerializer.Deserialize<List<CustomPreset>>(json);
+            if (loaded != null)
+            {
+                _customPresets.AddRange(loaded);
+            }
+        }
+        catch
+        {
+            // 破損時は空リストから開始
+        }
+    }
+
+    float GetCustomListMaxScroll(int visibleHeight)
+    {
+        if (_customPresets.Count == 0)
+        {
+            return 0f;
+        }
+
+        float totalHeight = _customPresets.Count * (UiMetrics.CustomItemHeight + UiMetrics.CustomItemGapY) - UiMetrics.CustomItemGapY;
+        return MathF.Max(0f, totalHeight - visibleHeight);
+    }
+
     void UpdateUiControls(MouseState mouse, in UiLayout layout)
     {
         bool leftPressed = mouse.LeftButton == ButtonState.Pressed && _prevMouseState.LeftButton == ButtonState.Released;
         bool leftDown = mouse.LeftButton == ButtonState.Pressed;
         Point cursor = new(mouse.X, mouse.Y);
+
+        // 名前入力ダイアログ表示中はダイアログ操作のみ受け付ける
+        if (_isNamingPreset)
+        {
+            _isMouseExhaling = false;
+            if (leftPressed)
+            {
+                if (_modalSaveRect.Contains(cursor))
+                {
+                    ConfirmSaveCustomPreset();
+                }
+                else if (_modalCancelRect.Contains(cursor))
+                {
+                    _isNamingPreset = false;
+                }
+            }
+            return;
+        }
 
         bool holdingExhaleBtn = leftDown && _exhaleHoldButton.Bounds.Contains(cursor);
         bool holdingStage = leftDown && layout.StageRect.Contains(cursor);
@@ -446,6 +650,51 @@ public partial class FuyumiSimulator
                 float ratio = Math.Clamp((mouse.X - slider.TrackRect.X) / (float)slider.TrackRect.Width, 0f, 1f);
                 float newVal = MathHelper.Lerp(slider.Min, slider.Max, ratio);
                 slider.Setter(newVal);
+                _activeCustomPresetName = string.Empty;
+            }
+        }
+
+        // カスタムプリセット領域のホイールスクロール＆クリック判定
+        Rectangle listRect = layout.CustomListRect;
+        float maxScroll = GetCustomListMaxScroll(listRect.Height);
+        _customScrollOffset = Math.Clamp(_customScrollOffset, 0f, maxScroll);
+
+        if (listRect.Contains(cursor))
+        {
+            int wheelDelta = mouse.ScrollWheelValue - _prevMouseState.ScrollWheelValue;
+            if (wheelDelta != 0)
+            {
+                _customScrollOffset = Math.Clamp(_customScrollOffset - wheelDelta * 0.25f, 0f, maxScroll);
+            }
+
+            if (leftPressed)
+            {
+                int itemWidth = listRect.Width - (maxScroll > 0f ? UiMetrics.CustomScrollbarWidth + 4 : 0);
+                for (int i = 0; i < _customPresets.Count; i++)
+                {
+                    int itemY = listRect.Y + i * (UiMetrics.CustomItemHeight + UiMetrics.CustomItemGapY) - (int)_customScrollOffset;
+                    Rectangle itemRect = new(listRect.X, itemY, itemWidth, UiMetrics.CustomItemHeight);
+                    if (!itemRect.Contains(cursor))
+                    {
+                        continue;
+                    }
+
+                    Rectangle deleteRect = new(
+                        itemRect.Right - UiMetrics.CustomDeleteButtonWidth,
+                        itemRect.Y,
+                        UiMetrics.CustomDeleteButtonWidth,
+                        itemRect.Height);
+
+                    if (deleteRect.Contains(cursor))
+                    {
+                        DeleteCustomPreset(i);
+                    }
+                    else
+                    {
+                        ApplyCustomPreset(_customPresets[i]);
+                    }
+                    break;
+                }
             }
         }
     }
@@ -455,6 +704,171 @@ public partial class FuyumiSimulator
         DrawLeftControlPanel(in layout);
         DrawTopCenterStatusBanner(layout.TopBannerRect, in metrics);
         DrawRightAnalyticsPanel(in layout);
+        DrawCustomPresetList(in layout);
+
+        if (_isNamingPreset)
+        {
+            DrawPresetNamingModal();
+        }
+    }
+
+    void DrawCustomPresetList(in UiLayout layout)
+    {
+        Rectangle listRect = layout.CustomListRect;
+        _spriteBatch.Draw(_pixelTexture, listRect, new Color(16, 22, 36, 200));
+        DrawRectOutline(listRect, 1f, new Color(75, 105, 145, 100));
+
+        if (_customPresets.Count == 0)
+        {
+            DrawFittedText(
+                "右上の「+」で現在の状態を保存",
+                new Vector2(listRect.X + 10f, listRect.Y + (listRect.Height - 16f) * 0.5f),
+                listRect.Width - 20f,
+                FontSize.Text4,
+                new Color(145, 165, 195));
+            return;
+        }
+
+        // スクロール領域外へのはみ出しを防止するためシザークリッピングへ切替
+        _spriteBatch.End();
+
+        Rectangle prevScissor = GraphicsDevice.ScissorRectangle;
+        Rectangle clippedScissor = Rectangle.Intersect(listRect, GraphicsDevice.Viewport.Bounds);
+        GraphicsDevice.ScissorRectangle = clippedScissor;
+
+        _spriteBatch.Begin(
+            SpriteSortMode.Deferred,
+            BlendState.AlphaBlend,
+            SamplerState.LinearClamp,
+            null,
+            _scissorRasterizer);
+
+        MouseState mouse = Mouse.GetState();
+        Point cursor = new(mouse.X, mouse.Y);
+        bool cursorInList = !_isNamingPreset && listRect.Contains(cursor);
+
+        float maxScroll = GetCustomListMaxScroll(listRect.Height);
+        int itemWidth = listRect.Width - (maxScroll > 0f ? UiMetrics.CustomScrollbarWidth + 6 : 4);
+
+        for (int i = 0; i < _customPresets.Count; i++)
+        {
+            CustomPreset preset = _customPresets[i];
+            int itemY = listRect.Y + 2 + i * (UiMetrics.CustomItemHeight + UiMetrics.CustomItemGapY) - (int)_customScrollOffset;
+            Rectangle itemRect = new(listRect.X + 2, itemY, itemWidth, UiMetrics.CustomItemHeight);
+
+            if (itemRect.Bottom < listRect.Top || itemRect.Top > listRect.Bottom)
+            {
+                continue;
+            }
+
+            Rectangle deleteRect = new(
+                itemRect.Right - UiMetrics.CustomDeleteButtonWidth,
+                itemRect.Y,
+                UiMetrics.CustomDeleteButtonWidth,
+                itemRect.Height);
+
+            bool selected = _activeCustomPresetName == preset.Name;
+            bool hovered = cursorInList && itemRect.Contains(cursor);
+            bool deleteHovered = cursorInList && deleteRect.Contains(cursor);
+
+            Color fill = selected
+                ? new Color(35, 115, 175, 235)
+                : hovered
+                    ? new Color(38, 52, 76, 230)
+                    : new Color(24, 34, 52, 220);
+
+            Color border = selected ? new Color(135, 235, 255, 255) : new Color(90, 120, 160, 120);
+
+            _spriteBatch.Draw(_pixelTexture, itemRect, fill);
+            DrawRectOutline(itemRect, selected ? 1.5f : 1f, border);
+
+            // 削除ボタン（×）
+            Color delBg = deleteHovered ? new Color(195, 65, 75, 230) : new Color(45, 55, 75, 160);
+            _spriteBatch.Draw(_pixelTexture, deleteRect, delBg);
+            DrawCenteredText("×", deleteRect, FontSize.Text3, deleteHovered ? Color.White : new Color(190, 200, 215));
+
+            // プリセット名＆条件サマリー
+            float textMaxW = itemRect.Width - UiMetrics.CustomDeleteButtonWidth - 12f;
+            string summary = $"{preset.AmbientTempC:F1}℃ / {preset.AmbientHumPct:F0}% ・ {preset.BreathVelocityMs:F1}m/s";
+            DrawFittedText(preset.Name, new Vector2(itemRect.X + 7f, itemRect.Y + 4f), textMaxW, FontSize.Text3, Color.White);
+            DrawFittedText(summary, new Vector2(itemRect.X + 7f, itemRect.Y + 23f), textMaxW, FontSize.Text4, new Color(185, 215, 240));
+        }
+
+        // スクロールバー描画
+        if (maxScroll > 0f)
+        {
+            float totalContentH = listRect.Height + maxScroll;
+            float thumbRatio = Math.Clamp(listRect.Height / totalContentH, 0.15f, 1f);
+            int thumbH = Math.Max(18, (int)(listRect.Height * thumbRatio));
+            int trackTravel = listRect.Height - thumbH;
+            int thumbY = listRect.Y + (int)((_customScrollOffset / maxScroll) * trackTravel);
+
+            Rectangle thumbRect = new(
+                listRect.Right - UiMetrics.CustomScrollbarWidth - 2,
+                thumbY,
+                UiMetrics.CustomScrollbarWidth,
+                thumbH);
+            _spriteBatch.Draw(_pixelTexture, thumbRect, new Color(120, 175, 225, 190));
+        }
+
+        _spriteBatch.End();
+        GraphicsDevice.ScissorRectangle = prevScissor;
+
+        // 通常の SpriteBatch 状態に復帰
+        _spriteBatch.Begin(SpriteSortMode.Deferred, BlendState.AlphaBlend, SamplerState.LinearClamp, null, null);
+    }
+
+    void DrawPresetNamingModal()
+    {
+        int screenW = GraphicsDevice.Viewport.Width;
+        int screenH = GraphicsDevice.Viewport.Height;
+
+        // 背景暗幕
+        _spriteBatch.Draw(_pixelTexture, new Rectangle(0, 0, screenW, screenH), new Color(5, 8, 15, 180));
+
+        int boxW = 420;
+        int boxH = 176;
+        Rectangle box = new((screenW - boxW) / 2, (screenH - boxH) / 2, boxW, boxH);
+
+        _spriteBatch.Draw(_pixelTexture, box, new Color(18, 26, 44, 250));
+        DrawRectOutline(box, 2f, new Color(125, 225, 255, 255));
+
+        DrawJapaneseText("現在の状態をプリセット保存", new Vector2(box.X + 18f, box.Y + 14f), FontSize.Text2, Color.White);
+
+        string condInfo = $"条件: {_ambientTempC:F1}℃ / {_ambientHumPct:F0}% ｜ 速度 {_breathVelocityMs:F1}m/s ・ 口径 {_mouthDiameterMm:F0}mm";
+        DrawFittedText(condInfo, new Vector2(box.X + 18f, box.Y + 44f), boxW - 36f, FontSize.Text4, new Color(175, 210, 240));
+
+        // テキスト入力欄
+        Rectangle inputRect = new(box.X + 18, box.Y + 70, boxW - 36, 36);
+        _spriteBatch.Draw(_pixelTexture, inputRect, new Color(10, 15, 26, 255));
+        DrawRectOutline(inputRect, 1.5f, new Color(110, 210, 250, 230));
+
+        bool blink = ((int)(DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond / 500) % 2) == 0;
+        string displayText = string.IsNullOrEmpty(_namingBuffer)
+            ? (blink ? "|" : "例: サハラ砂漠")
+            : _namingBuffer + (blink ? "|" : string.Empty);
+
+        Color textColor = string.IsNullOrEmpty(_namingBuffer) ? new Color(120, 140, 170) : Color.White;
+        DrawFittedText(displayText, new Vector2(inputRect.X + 10f, inputRect.Y + 8f), inputRect.Width - 20f, FontSize.Text3, textColor);
+
+        // 保存・キャンセルボタン
+        MouseState mouse = Mouse.GetState();
+        Point cursor = new(mouse.X, mouse.Y);
+
+        int btnW = (boxW - 48) / 2;
+        _modalCancelRect = new Rectangle(box.X + 18, box.Y + 122, btnW, 36);
+        _modalSaveRect = new Rectangle(box.X + 30 + btnW, box.Y + 122, btnW, 36);
+
+        bool cancelHover = _modalCancelRect.Contains(cursor);
+        bool saveHover = _modalSaveRect.Contains(cursor);
+
+        _spriteBatch.Draw(_pixelTexture, _modalCancelRect, cancelHover ? new Color(65, 78, 102) : new Color(42, 52, 72));
+        DrawRectOutline(_modalCancelRect, 1f, new Color(120, 145, 180));
+        DrawCenteredText("キャンセル (Esc)", _modalCancelRect, FontSize.Text4, Color.White);
+
+        _spriteBatch.Draw(_pixelTexture, _modalSaveRect, saveHover ? new Color(45, 155, 215) : new Color(32, 120, 180));
+        DrawRectOutline(_modalSaveRect, 1.5f, new Color(140, 235, 255));
+        DrawCenteredText("保存 (Enter)", _modalSaveRect, FontSize.Text4, Color.White);
     }
 
     void DrawLeftControlPanel(in UiLayout layout)
@@ -469,7 +883,8 @@ public partial class FuyumiSimulator
         DrawFittedText("冬味シミュレーター", new Vector2(x, UiMetrics.TitleY), contentW, FontSize.Text1, Color.White);
         DrawJapaneseText("■ 呼吸コントロール", new Vector2(x, UiMetrics.BreathSectionHeaderY), FontSize.Text2, new Color(185, 205, 230));
         DrawJapaneseText("■ 気象プリセット", new Vector2(x, UiMetrics.WeatherSectionHeaderY), FontSize.Text2, new Color(185, 205, 230));
-
+        DrawJapaneseText("■ カスタムプリセット", new Vector2(x, UiMetrics.CustomSectionHeaderY), FontSize.Text2, new Color(185, 205, 230));
+        
         MouseState mouse = Mouse.GetState();
         Point cursor = new(mouse.X, mouse.Y);
 

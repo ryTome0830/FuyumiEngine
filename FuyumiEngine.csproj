@@ -1,20 +1,26 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <!-- コンパイラ設定 -->
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <RollForward>Major</RollForward>
     <PublishReadyToRun>false</PublishReadyToRun>
     <TieredCompilation>false</TieredCompilation>
+    <RootNamespace>FuyumiEngine</RootNamespace>
+    <Version>2.0.0</Version>
   </PropertyGroup>
+
+  <!-- MonoGame -->
   <PropertyGroup>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Icon.ico</ApplicationIcon>
   </PropertyGroup>
+  
+  <!-- リソース -->
   <ItemGroup>
     <None Remove="Icon.ico" />
     <None Remove="Icon.bmp" />
-  </ItemGroup>
-  <ItemGroup>
+
     <EmbeddedResource Include="Icon.ico">
       <LogicalName>Icon.ico</LogicalName>
     </EmbeddedResource>
@@ -22,13 +28,30 @@
       <LogicalName>Icon.bmp</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
+  
+  <!-- パッケージ -->
   <ItemGroup>
     <PackageReference Include="FontStashSharp.MonoGame" Version="1.6.2" />
     <PackageReference Include="MonoGame.Framework.DesktopGL" Version="3.8.6.1" />
     <PackageReference Include="MonoGame.Content.Builder.Task" Version="3.8.6.1" />
   </ItemGroup>
 
+  <!-- ビルド設定 -->
   <PropertyGroup>
-    <RootNamespace>FuyumiEngine</RootNamespace>
+    <DefaultItemExcludes>$(DefaultItemExcludes);publish/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' != '' And $(RuntimeIdentifier.Contains('-'))">
+    <_TargetPlatform Condition="$(RuntimeIdentifier.StartsWith('win-'))">windows</_TargetPlatform>
+    <_TargetPlatform Condition="$(RuntimeIdentifier.StartsWith('linux-'))">linux</_TargetPlatform>
+    <_TargetPlatform Condition="$(RuntimeIdentifier.StartsWith('osx-'))">macos</_TargetPlatform>
+    <_TargetPlatform Condition="'$(_TargetPlatform)' == ''">$(RuntimeIdentifier.Substring(0, $(RuntimeIdentifier.IndexOf('-'))))</_TargetPlatform>
+
+    <!-- 単一ファイル・自己完結出力 -->
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+
+    <!-- 出力先フォルダ -->
+    <PublishDir>publish/$(_TargetPlatform)/FuyumiEngine_$(Version)/</PublishDir>
   </PropertyGroup>
 </Project>
