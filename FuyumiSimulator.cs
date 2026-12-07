@@ -116,7 +116,7 @@ public partial class FuyumiSimulator : Game
         MouseState mouseState = Mouse.GetState();
         KeyboardState keyState = Keyboard.GetState();
 
-        if (!_isNamingPreset && keyState.IsKeyDown(Keys.F11) && _prevKeyState.IsKeyUp(Keys.F11))
+        if (!IsTextInputActive && keyState.IsKeyDown(Keys.F11) && _prevKeyState.IsKeyUp(Keys.F11))
         {
             ToggleFullScreen();
         }

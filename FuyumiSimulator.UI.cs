@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
 using FontStashSharp;
@@ -104,6 +105,7 @@ public partial class FuyumiSimulator
         public float Min { get; }
         public float Max { get; }
         public Rectangle TrackRect { get; set; }
+        public Rectangle ValueHitRect { get; set; }
         public Func<float> Getter { get; }
         public Action<float> Setter { get; }
         public bool IsDragging { get; set; }
@@ -163,6 +165,12 @@ public partial class FuyumiSimulator
     Rectangle _modalSaveRect;
     Rectangle _modalCancelRect;
 
+    UiSlider _editingSlider = null!;
+    string _sliderInputBuffer = string.Empty;
+    bool _sliderInputReplaceOnFirstChar;
+
+    bool IsTextInputActive => _isNamingPreset || _editingSlider != null;
+
     static string CustomPresetFilePath =>
         Path.Combine(AppContext.BaseDirectory, "fuyumi_custom_presets.json");
 
@@ -177,6 +185,38 @@ public partial class FuyumiSimulator
         {
             slider.IsDragging = false;
         }
+        _editingSlider = null;
+    }
+
+    void BeginEditSlider(UiSlider slider)
+    {
+        _editingSlider = slider;
+        _sliderInputBuffer = slider.Getter().ToString(slider.Format, CultureInfo.InvariantCulture);
+        _sliderInputReplaceOnFirstChar = true;
+        foreach (UiSlider s in _sliders)
+        {
+            s.IsDragging = false;
+        }
+    }
+
+    bool CommitSliderInput()
+    {
+        if (_editingSlider == null)
+        {
+            return true;
+        }
+
+        if (!float.TryParse(_sliderInputBuffer, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed) ||
+            !float.IsFinite(parsed))
+        {
+            return false;
+        }
+
+        float clamped = Math.Clamp(parsed, _editingSlider.Min, _editingSlider.Max);
+        _editingSlider.Setter(clamped);
+        _activeCustomPresetName = string.Empty;
+        _editingSlider = null;
+        return true;
     }
 
     static UiLayout ComputeUiLayout(int screenW, int screenH)
@@ -365,21 +405,21 @@ public partial class FuyumiSimulator
 
         _sliders.Clear();
 
-        _velocitySlider = new("吐出速度 v0", "m/s", "F1", 0.4f, 10.0f, () => _breathVelocityMs, v =>
+        _velocitySlider = new("吐出速度 v0", "m/s", "F1", 0.2f, 25.0f, () => _breathVelocityMs, v =>
         {
             _breathVelocityMs = v;
             _activeBreathPresetName = "カスタム";
         });
         _sliders.Add(_velocitySlider);
 
-        _diameterSlider = new("口の直径 d", "mm", "F0", 8f, 45f, () => _mouthDiameterMm, v =>
+        _diameterSlider = new("口の直径 d", "mm", "F0", 5f, 60f, () => _mouthDiameterMm, v =>
         {
             _mouthDiameterMm = v;
             _activeBreathPresetName = "カスタム";
         });
         _sliders.Add(_diameterSlider);
 
-        _tempSlider = new("外気温 Ta", "℃", "F1", -50f, 50f, () => _ambientTempC, v =>
+        _tempSlider = new("外気温 Ta", "℃", "F1", -50f, 55f, () => _ambientTempC, v =>
         {
             _ambientTempC = v;
             _activeWeatherPresetName = "カスタム";
@@ -437,6 +477,16 @@ public partial class FuyumiSimulator
         _tempSlider.TrackRect = new Rectangle(x, UiMetrics.TempSliderY, fullW, UiMetrics.SliderHeight);
         _humSlider.TrackRect = new Rectangle(x, UiMetrics.HumSliderY, fullW, UiMetrics.SliderHeight);
 
+        foreach (UiSlider slider in _sliders)
+        {
+            const int valueBoxW = 88;
+            slider.ValueHitRect = new Rectangle(
+                slider.TrackRect.Right - valueBoxW,
+                slider.TrackRect.Y - 23,
+                valueBoxW,
+                20);
+        }
+
         int fullScreenY = layout.LeftPanelRect.Bottom - UiMetrics.LeftInnerPadding - UiMetrics.FullScreenButtonHeight;
         _fullScreenButton.Bounds = new Rectangle(x, fullScreenY, fullW, UiMetrics.FullScreenButtonHeight);
     }
@@ -458,29 +508,93 @@ public partial class FuyumiSimulator
 
     void OnWindowTextInput(object sender, TextInputEventArgs e)
     {
-        if (!_isNamingPreset)
+        if (_isNamingPreset)
+        {
+            if (e.Character == '\b')
+            {
+                if (_namingBuffer.Length > 0)
+                {
+                    _namingBuffer = _namingBuffer[..^1];
+                }
+            }
+            else if (e.Character == '\r' || e.Character == '\n')
+            {
+                ConfirmSaveCustomPreset();
+            }
+            else if (e.Character == '\x1b')
+            {
+                _isNamingPreset = false;
+            }
+            else if (!char.IsControl(e.Character) && _namingBuffer.Length < 24)
+            {
+                _namingBuffer += e.Character;
+            }
+            return;
+        }
+
+        if (_editingSlider == null)
         {
             return;
         }
 
-        if (e.Character == '\b')
+        char ch = e.Character;
+        if (ch == '\b')
         {
-            if (_namingBuffer.Length > 0)
+            if (_sliderInputReplaceOnFirstChar)
             {
-                _namingBuffer = _namingBuffer[..^1];
+                _sliderInputBuffer = string.Empty;
+                _sliderInputReplaceOnFirstChar = false;
+                return;
+            }
+            _sliderInputReplaceOnFirstChar = false;
+            if (_sliderInputBuffer.Length > 0)
+            {
+                _sliderInputBuffer = _sliderInputBuffer[..^1];
             }
         }
-        else if (e.Character == '\r' || e.Character == '\n')
+        else if (ch == '\r' || ch == '\n')
         {
-            ConfirmSaveCustomPreset();
+            CommitSliderInput();
         }
-        else if (e.Character == '\x1b')
+        else if (ch == '\x1b')
         {
-            _isNamingPreset = false;
+            _editingSlider = null;
         }
-        else if (!char.IsControl(e.Character) && _namingBuffer.Length < 24)
+        else if (ch is >= '0' and <= '9')
         {
-            _namingBuffer += e.Character;
+            if (_sliderInputReplaceOnFirstChar)
+            {
+                _sliderInputBuffer = string.Empty;
+                _sliderInputReplaceOnFirstChar = false;
+            }
+            if (_sliderInputBuffer.Length < 10)
+            {
+                _sliderInputBuffer += ch;
+            }
+        }
+        else if (ch == '.')
+        {
+            if (_sliderInputReplaceOnFirstChar)
+            {
+                _sliderInputBuffer = "0";
+                _sliderInputReplaceOnFirstChar = false;
+            }
+            if (!_sliderInputBuffer.Contains('.') && _sliderInputBuffer.Length < 10)
+            {
+                _sliderInputBuffer = string.IsNullOrEmpty(_sliderInputBuffer) ? "0." : _sliderInputBuffer + ".";
+            }
+        }
+        else if (ch == '-' && _editingSlider.Min < 0f)
+        {
+            if (_sliderInputReplaceOnFirstChar)
+            {
+                _sliderInputBuffer = "-";
+                _sliderInputReplaceOnFirstChar = false;
+            }
+            else if (_sliderInputBuffer.Length == 0)
+            {
+                _sliderInputBuffer = "-";
+            }
         }
     }
 
@@ -611,6 +725,11 @@ public partial class FuyumiSimulator
             return;
         }
 
+        if (leftPressed && _editingSlider != null && !_editingSlider.ValueHitRect.Contains(cursor) && !CommitSliderInput())
+        {
+            return;
+        }
+
         bool holdingExhaleBtn = leftDown && _exhaleHoldButton.Bounds.Contains(cursor);
         bool holdingStage = leftDown && layout.StageRect.Contains(cursor);
         _isMouseExhaling = holdingExhaleBtn || holdingStage;
@@ -629,11 +748,17 @@ public partial class FuyumiSimulator
 
         foreach (UiSlider slider in _sliders)
         {
+            if (leftPressed && slider.ValueHitRect.Contains(cursor))
+            {
+                BeginEditSlider(slider);
+                continue;
+            }
+
             Rectangle hitArea = new(
                 slider.TrackRect.X - 8,
-                slider.TrackRect.Y - 14,
+                slider.TrackRect.Y - 6,
                 slider.TrackRect.Width + 16,
-                slider.TrackRect.Height + 28);
+                slider.TrackRect.Height + 16);
 
             if (leftPressed && hitArea.Contains(cursor))
             {
@@ -920,12 +1045,50 @@ public partial class FuyumiSimulator
         {
             float val = slider.Getter();
             float ratio = Math.Clamp((val - slider.Min) / (slider.Max - slider.Min), 0f, 1f);
+            bool isEditing = _editingSlider == slider;
+            bool isValHovered = !_isNamingPreset && slider.ValueHitRect.Contains(cursor);
 
             DrawJapaneseText(slider.Label, new Vector2(slider.TrackRect.X, slider.TrackRect.Y - 20f), FontSize.Text3, new Color(220, 232, 248));
 
-            string valText = $"{val.ToString(slider.Format)} {slider.Unit}";
-            float valWidth = MeasureJapaneseText(valText, 13);
-            DrawJapaneseText(valText, new Vector2(slider.TrackRect.Right - valWidth, slider.TrackRect.Y - 20f), FontSize.Text4, new Color(130, 230, 255));
+            Rectangle valBox = slider.ValueHitRect;
+            if (isEditing)
+            {
+                _spriteBatch.Draw(_pixelTexture, valBox, new Color(10, 16, 30, 255));
+                bool validInput =
+                    float.TryParse(_sliderInputBuffer, NumberStyles.Float, CultureInfo.InvariantCulture, out float editValue) &&
+                    float.IsFinite(editValue);
+                DrawRectOutline(valBox, 1.5f, validInput ? new Color(130, 235, 255, 255) : new Color(255, 110, 110, 255));
+
+                string editStr = _sliderInputBuffer;
+                if (_sliderInputReplaceOnFirstChar && !string.IsNullOrEmpty(_sliderInputBuffer))
+                {
+                    float selectionWidth = MathF.Min(valBox.Width - 8f, MeasureJapaneseText(_sliderInputBuffer, FontSize.Text4) + 4f);
+                    _spriteBatch.Draw(
+                        _pixelTexture,
+                        new Rectangle((int)(valBox.Right - selectionWidth - 4f), valBox.Y + 2, (int)selectionWidth, valBox.Height - 4),
+                        new Color(45, 130, 195, 170));
+                }
+
+                float editWidth = MeasureJapaneseText(editStr, FontSize.Text4);
+                DrawJapaneseText(editStr, new Vector2(valBox.Right - editWidth - 5f, valBox.Y + 2f), FontSize.Text4, Color.White);
+            }
+            else
+            {
+                if (isValHovered)
+                {
+                    _spriteBatch.Draw(_pixelTexture, valBox, new Color(34, 48, 72, 230));
+                    DrawRectOutline(valBox, 1f, new Color(110, 185, 235, 190));
+                }
+                else
+                {
+                    _spriteBatch.Draw(_pixelTexture, valBox, new Color(20, 30, 48, 170));
+                    DrawRectOutline(valBox, 1f, new Color(75, 105, 145, 90));
+                }
+
+                string valText = $"{val.ToString(slider.Format, CultureInfo.InvariantCulture)} {slider.Unit}";
+                float valWidth = MeasureJapaneseText(valText, FontSize.Text4);
+                DrawJapaneseText(valText, new Vector2(valBox.Right - valWidth - 5f, valBox.Y + 2f), FontSize.Text4, new Color(130, 230, 255));
+            }
 
             _spriteBatch.Draw(_pixelTexture, slider.TrackRect, new Color(36, 48, 70, 255));
             Rectangle fillRect = new(slider.TrackRect.X, slider.TrackRect.Y, (int)(slider.TrackRect.Width * ratio), slider.TrackRect.Height);
@@ -980,6 +1143,19 @@ public partial class FuyumiSimulator
         DrawSaturationCurveGraph(layout.PsychroGraphRect);
     }
 
+    static float ComputeNiceLwcMax(float rawPeak)
+    {
+        float padded = MathF.Max(0.10f, rawPeak * 1.15f);
+        float step = padded switch
+        {
+            <= 0.25f => 0.05f,
+            <= 1.20f => 0.20f,
+            <= 3.00f => 0.50f,
+            _ => 1.00f
+        };
+        return MathF.Ceiling(padded / step) * step;
+    }
+
     void DrawLwcComparisonGraph(Rectangle box)
     {
         _spriteBatch.Draw(_pixelTexture, box, new Color(16, 24, 40, 235));
@@ -988,7 +1164,7 @@ public partial class FuyumiSimulator
         DrawFittedText("① 距離別 LWC比較（実線: 実LWC / 点線: 平衡LWC）", new Vector2(box.X + 10f, box.Y + 8f), box.Width - 20f, FontSize.Text3, Color.White);
         DrawFittedText("水色: はー / 橙: ふー / 緑: 現在設定", new Vector2(box.X + 10f, box.Y + 25f), box.Width - 20f, FontSize.Text4, new Color(180, 205, 230));
 
-        float plotX = box.X + 42f;
+        float plotX = box.X + 44f;
         float plotY = box.Y + 46f;
         float plotW = box.Width - 58f;
         float plotH = box.Height - 76f;
@@ -1000,6 +1176,9 @@ public partial class FuyumiSimulator
         Span<PlumeSample> haaProfile = stackalloc PlumeSample[sampleCount];
         Span<PlumeSample> fuuProfile = stackalloc PlumeSample[sampleCount];
         Span<PlumeSample> curProfile = stackalloc PlumeSample[sampleCount];
+        Span<float> haaEq = stackalloc float[sampleCount];
+        Span<float> fuuEq = stackalloc float[sampleCount];
+        Span<float> curEq = stackalloc float[sampleCount];
 
         BreathCondition haaCond = new(FixedBreathTempC, FixedBreathHumPct, 1.0f, 0.035f, FixedEntrainmentCoeff);
         BreathCondition fuuCond = new(FixedBreathTempC, FixedBreathHumPct, 6.5f, 0.012f, FixedEntrainmentCoeff);
@@ -1011,7 +1190,21 @@ public partial class FuyumiSimulator
         AirState ambientState = FuyumiSolver.ComputeAirState(_env.TemperatureC, _env.RelativeHumidity, _env.PressureHPa);
         AirState breathState = FuyumiSolver.ComputeAirState(_currentBreath.TemperatureC, _currentBreath.RelativeHumidity, _env.PressureHPa);
 
-        const float maxLwcScale = 1.2f;
+        bool hasCustom = _activeBreathPresetName != "はー" && _activeBreathPresetName != "ふー";
+        float peakLwc = 0f;
+        for (int i = 0; i < sampleCount; i++)
+        {
+            FuyumiSolver.SolveMixingEquilibrium(in breathState, in ambientState, _env.PressureHPa, haaProfile[i].BreathFraction, out _, out haaEq[i], out _);
+            FuyumiSolver.SolveMixingEquilibrium(in breathState, in ambientState, _env.PressureHPa, fuuProfile[i].BreathFraction, out _, out fuuEq[i], out _);
+            peakLwc = MathF.Max(peakLwc, MathF.Max(haaProfile[i].LwcGramsPerM3, haaEq[i]));
+            peakLwc = MathF.Max(peakLwc, MathF.Max(fuuProfile[i].LwcGramsPerM3, fuuEq[i]));
+            if (hasCustom)
+            {
+                FuyumiSolver.SolveMixingEquilibrium(in breathState, in ambientState, _env.PressureHPa, curProfile[i].BreathFraction, out _, out curEq[i], out _);
+                peakLwc = MathF.Max(peakLwc, MathF.Max(curProfile[i].LwcGramsPerM3, curEq[i]));
+            }
+        }
+        float maxLwcScale = ComputeNiceLwcMax(peakLwc);
 
         for (int i = 1; i < sampleCount; i++)
         {
@@ -1023,29 +1216,23 @@ public partial class FuyumiSimulator
             // 点線：平衡LWC（瞬時平衡と仮定したときの最大凝縮可能量）
             if (i % 2 == 1)
             {
-                FuyumiSolver.SolveMixingEquilibrium(in breathState, in ambientState, _env.PressureHPa, haaProfile[i - 1].BreathFraction, out _, out float hEq0, out _);
-                FuyumiSolver.SolveMixingEquilibrium(in breathState, in ambientState, _env.PressureHPa, haaProfile[i].BreathFraction, out _, out float hEq1, out _);
                 DrawLine(
-                    new Vector2(x0, plotY + plotH - Math.Clamp(hEq0 / maxLwcScale, 0f, 1f) * plotH),
-                    new Vector2(x1, plotY + plotH - Math.Clamp(hEq1 / maxLwcScale, 0f, 1f) * plotH),
+                    new Vector2(x0, plotY + plotH - Math.Clamp(haaEq[i - 1] / maxLwcScale, 0f, 1f) * plotH),
+                    new Vector2(x1, plotY + plotH - Math.Clamp(haaEq[i] / maxLwcScale, 0f, 1f) * plotH),
                     1.5f,
                     new Color(110, 225, 255, 115));
 
-                FuyumiSolver.SolveMixingEquilibrium(in breathState, in ambientState, _env.PressureHPa, fuuProfile[i - 1].BreathFraction, out _, out float fEq0, out _);
-                FuyumiSolver.SolveMixingEquilibrium(in breathState, in ambientState, _env.PressureHPa, fuuProfile[i].BreathFraction, out _, out float fEq1, out _);
                 DrawLine(
-                    new Vector2(x0, plotY + plotH - Math.Clamp(fEq0 / maxLwcScale, 0f, 1f) * plotH),
-                    new Vector2(x1, plotY + plotH - Math.Clamp(fEq1 / maxLwcScale, 0f, 1f) * plotH),
+                    new Vector2(x0, plotY + plotH - Math.Clamp(fuuEq[i - 1] / maxLwcScale, 0f, 1f) * plotH),
+                    new Vector2(x1, plotY + plotH - Math.Clamp(fuuEq[i] / maxLwcScale, 0f, 1f) * plotH),
                     1.5f,
                     new Color(255, 170, 95, 115));
 
-                if (_activeBreathPresetName == "カスタム")
+                if (hasCustom)
                 {
-                    FuyumiSolver.SolveMixingEquilibrium(in breathState, in ambientState, _env.PressureHPa, curProfile[i - 1].BreathFraction, out _, out float cEq0, out _);
-                    FuyumiSolver.SolveMixingEquilibrium(in breathState, in ambientState, _env.PressureHPa, curProfile[i].BreathFraction, out _, out float cEq1, out _);
                     DrawLine(
-                        new Vector2(x0, plotY + plotH - Math.Clamp(cEq0 / maxLwcScale, 0f, 1f) * plotH),
-                        new Vector2(x1, plotY + plotH - Math.Clamp(cEq1 / maxLwcScale, 0f, 1f) * plotH),
+                        new Vector2(x0, plotY + plotH - Math.Clamp(curEq[i - 1] / maxLwcScale, 0f, 1f) * plotH),
+                        new Vector2(x1, plotY + plotH - Math.Clamp(curEq[i] / maxLwcScale, 0f, 1f) * plotH),
                         1.5f,
                         new Color(130, 255, 175, 125));
                 }
@@ -1068,7 +1255,7 @@ public partial class FuyumiSimulator
                 2.5f,
                 new Color(255, 170, 95, 245));
 
-            if (_activeBreathPresetName == "カスタム")
+            if (hasCustom)
             {
                 float c0 = Math.Clamp(curProfile[i - 1].LwcGramsPerM3 / maxLwcScale, 0f, 1f);
                 float c1 = Math.Clamp(curProfile[i].LwcGramsPerM3 / maxLwcScale, 0f, 1f);
@@ -1080,12 +1267,13 @@ public partial class FuyumiSimulator
             }
         }
 
-        DrawJapaneseText("0cm", new Vector2(plotX - 10f, plotY + plotH + 6f), FontSize.Text3, new Color(170, 190, 215));
-        DrawJapaneseText("25cm", new Vector2(plotX + plotW * 0.5f - 14f, plotY + plotH + 6f), FontSize.Text3, new Color(170, 190, 215));
-        DrawJapaneseText("50cm", new Vector2(plotX + plotW - 22f, plotY + plotH + 6f), FontSize.Text3, new Color(170, 190, 215));
-        DrawJapaneseText("1.2", new Vector2(box.X + 10f, plotY - 4f), FontSize.Text3, new Color(170, 190, 215));
-        DrawJapaneseText("0.6", new Vector2(box.X + 10f, plotY + plotH * 0.5f - 6f), FontSize.Text3, new Color(170, 190, 215));
-        DrawJapaneseText("0.0", new Vector2(box.X + 10f, plotY + plotH - 10f), FontSize.Text3, new Color(170, 190, 215));
+        string scaleFormat = maxLwcScale < 0.5f ? "F2" : "F1";
+        DrawJapaneseText("0cm", new Vector2(plotX - 10f, plotY + plotH + 6f), FontSize.Text4, new Color(170, 190, 215));
+        DrawJapaneseText("25cm", new Vector2(plotX + plotW * 0.5f - 14f, plotY + plotH + 6f), FontSize.Text4, new Color(170, 190, 215));
+        DrawJapaneseText("50cm", new Vector2(plotX + plotW - 22f, plotY + plotH + 6f), FontSize.Text4, new Color(170, 190, 215));
+        DrawJapaneseText(maxLwcScale.ToString(scaleFormat, CultureInfo.InvariantCulture), new Vector2(box.X + 8f, plotY - 4f), FontSize.Text4, new Color(170, 190, 215));
+        DrawJapaneseText((maxLwcScale * 0.5f).ToString(scaleFormat, CultureInfo.InvariantCulture), new Vector2(box.X + 8f, plotY + plotH * 0.5f - 6f), FontSize.Text4, new Color(170, 190, 215));
+        DrawJapaneseText("0", new Vector2(box.X + 8f, plotY + plotH - 10f), FontSize.Text4, new Color(170, 190, 215));
     }
 
     void DrawSaturationCurveGraph(Rectangle box)
@@ -1093,19 +1281,26 @@ public partial class FuyumiSimulator
         _spriteBatch.Draw(_pixelTexture, box, new Color(16, 24, 40, 235));
         DrawRectOutline(box, 1f, new Color(90, 130, 175, 110));
 
-        float plotX = box.X + 42f;
+        float plotX = box.X + 44f;
         float plotY = box.Y + 46f;
-        float plotW = box.Width - 58f;
+        float plotW = box.Width - 60f;
         float plotH = box.Height - 76f;
 
         DrawLine(new Vector2(plotX, plotY + plotH), new Vector2(plotX + plotW, plotY + plotH), 1.5f, new Color(255, 255, 255, 90));
         DrawLine(new Vector2(plotX, plotY), new Vector2(plotX, plotY + plotH), 1.5f, new Color(255, 255, 255, 90));
 
-        const float minT = -15f;
-        const float maxT = 40f;
-        const float maxW = 0.042f;
+        AirState amb = FuyumiSolver.ComputeAirState(_env.TemperatureC, _env.RelativeHumidity, _env.PressureHPa);
+        AirState br = FuyumiSolver.ComputeAirState(_currentBreath.TemperatureC, _currentBreath.RelativeHumidity, _env.PressureHPa);
 
-        const int steps = 56;
+        float rawMinT = MathF.Min(-15f, MathF.Min(amb.TemperatureC, br.TemperatureC) - 5f);
+        float rawMaxT = MathF.Max(40f, MathF.Max(amb.TemperatureC, br.TemperatureC) + 5f);
+        float minT = MathF.Floor(rawMinT / 5f) * 5f;
+        float maxT = MathF.Ceiling(rawMaxT / 5f) * 5f;
+        float wSatAtMaxT = FuyumiSolver.SaturationHumidityRatio(maxT, _env.PressureHPa);
+        float rawMaxW = MathF.Max(0.042f, MathF.Max(amb.HumidityRatio, MathF.Max(br.HumidityRatio, wSatAtMaxT)) * 1.12f);
+        float maxW = MathF.Ceiling(rawMaxW / 0.005f) * 0.005f;
+
+        const int steps = 64;
         for (int i = 1; i <= steps; i++)
         {
             float t0 = MathHelper.Lerp(minT, maxT, (i - 1) / (float)steps);
@@ -1114,14 +1309,28 @@ public partial class FuyumiSimulator
             float w0 = FuyumiSolver.SaturationHumidityRatio(t0, _env.PressureHPa);
             float w1 = FuyumiSolver.SaturationHumidityRatio(t1, _env.PressureHPa);
 
-            Vector2 p0 = new(plotX + (t0 - minT) / (maxT - minT) * plotW, plotY + plotH - Math.Clamp(w0 / maxW, 0f, 1f) * plotH);
-            Vector2 p1 = new(plotX + (t1 - minT) / (maxT - minT) * plotW, plotY + plotH - Math.Clamp(w1 / maxW, 0f, 1f) * plotH);
+            if (w0 > maxW && w1 > maxW)
+            {
+                continue;
+            }
+            if (w1 > maxW && w1 > w0)
+            {
+                float ratio = (maxW - w0) / (w1 - w0);
+                t1 = MathHelper.Lerp(t0, t1, ratio);
+                w1 = maxW;
+            }
+            else if (w0 > maxW && w0 > w1)
+            {
+                float ratio = (maxW - w1) / (w0 - w1);
+                t0 = MathHelper.Lerp(t1, t0, ratio);
+                w0 = maxW;
+            }
+
+            Vector2 p0 = new(plotX + (t0 - minT) / (maxT - minT) * plotW, plotY + plotH - w0 / maxW * plotH);
+            Vector2 p1 = new(plotX + (t1 - minT) / (maxT - minT) * plotW, plotY + plotH - w1 / maxW * plotH);
 
             DrawLine(p0, p1, 2.5f, new Color(255, 120, 140, 240));
         }
-
-        AirState amb = FuyumiSolver.ComputeAirState(_env.TemperatureC, _env.RelativeHumidity, _env.PressureHPa);
-        AirState br = FuyumiSolver.ComputeAirState(_currentBreath.TemperatureC, _currentBreath.RelativeHumidity, _env.PressureHPa);
 
         Vector2 pAmb = new(
             plotX + Math.Clamp((amb.TemperatureC - minT) / (maxT - minT), 0f, 1f) * plotW,
@@ -1161,28 +1370,40 @@ public partial class FuyumiSimulator
                 plotX + Math.Clamp((highCross.X - minT) / (maxT - minT), 0f, 1f) * plotW,
                 plotY + plotH - Math.Clamp(highCross.Y / maxW, 0f, 1f) * plotH);
 
-            DrawIntersectionMarker(c1Px, $"P1({lowCross.X:F1}℃,{lowCross.Y * 1000f:F1})", offsetBelow: true);
-            DrawIntersectionMarker(c2Px, $"P2({highCross.X:F1}℃,{highCross.Y * 1000f:F1})", offsetBelow: false);
+            DrawIntersectionMarker(c1Px, $"P1({lowCross.X:F1}℃,{lowCross.Y * 1000f:F1})", offsetBelow: true, box);
+            DrawIntersectionMarker(c2Px, $"P2({highCross.X:F1}℃,{highCross.Y * 1000f:F1})", offsetBelow: false, box);
         }
         else
         {
             DrawFittedText("交点: なし（全混合域で未飽和）", new Vector2(box.X + 10f, box.Y + 25f), box.Width - 20f, FontSize.Text4, new Color(170, 190, 215));
         }
 
-        DrawJapaneseText("外気", new Vector2(pAmb.X - 10f, pAmb.Y + 8f), FontSize.Text3, new Color(150, 220, 255));
-        DrawJapaneseText("呼気", new Vector2(pBr.X - 24f, pBr.Y - 18f), FontSize.Text3, new Color(255, 235, 140));
-        DrawJapaneseText("-15℃", new Vector2(plotX - 10f, plotY + plotH + 6f), FontSize.Text3, new Color(170, 190, 215));
-        DrawJapaneseText("10℃", new Vector2(plotX + 25f / 55f * plotW - 12f, plotY + plotH + 6f), FontSize.Text3, new Color(170, 190, 215));
-        DrawJapaneseText("40℃", new Vector2(plotX + plotW - 22f, plotY + plotH + 6f), FontSize.Text3, new Color(170, 190, 215));
+        float ambLabelX = Math.Clamp(pAmb.X - 10f, plotX + 2f, plotX + plotW - 32f);
+        float ambLabelY = Math.Clamp(pAmb.Y + 8f, plotY + 2f, plotY + plotH - 16f);
+        DrawJapaneseText("外気", new Vector2(ambLabelX, ambLabelY), FontSize.Text4, new Color(150, 220, 255));
+
+        float brLabelX = Math.Clamp(pBr.X - 24f, plotX + 2f, plotX + plotW - 32f);
+        float brLabelY = Math.Clamp(pBr.Y - 18f, plotY + 2f, plotY + plotH - 16f);
+        DrawJapaneseText("呼気", new Vector2(brLabelX, brLabelY), FontSize.Text4, new Color(255, 235, 140));
+
+        float midT = (minT + maxT) * 0.5f;
+        DrawJapaneseText($"{minT:F0}℃", new Vector2(plotX - 12f, plotY + plotH + 6f), FontSize.Text4, new Color(170, 190, 215));
+        DrawJapaneseText($"{midT:F0}℃", new Vector2(plotX + plotW * 0.5f - 14f, plotY + plotH + 6f), FontSize.Text4, new Color(170, 190, 215));
+        DrawJapaneseText($"{maxT:F0}℃", new Vector2(plotX + plotW - 22f, plotY + plotH + 6f), FontSize.Text4, new Color(170, 190, 215));
+        DrawJapaneseText($"{maxW * 1000f:F0}", new Vector2(box.X + 8f, plotY - 4f), FontSize.Text4, new Color(170, 190, 215));
+        DrawJapaneseText($"{maxW * 500f:F0}", new Vector2(box.X + 8f, plotY + plotH * 0.5f - 6f), FontSize.Text4, new Color(170, 190, 215));
+        DrawJapaneseText("0", new Vector2(box.X + 14f, plotY + plotH - 10f), FontSize.Text4, new Color(170, 190, 215));
     }
 
-    void DrawIntersectionMarker(Vector2 pos, string label, bool offsetBelow)
+    void DrawIntersectionMarker(Vector2 pos, string label, bool offsetBelow, Rectangle containerBox)
     {
         _spriteBatch.Draw(_pixelTexture, new Rectangle((int)pos.X - 4, (int)pos.Y - 4, 8, 8), Color.White);
         _spriteBatch.Draw(_pixelTexture, new Rectangle((int)pos.X - 2, (int)pos.Y - 2, 4, 4), new Color(255, 90, 120));
 
-        float labelY = offsetBelow ? pos.Y + 7f : pos.Y - 17f;
-        DrawJapaneseText(label, new Vector2(pos.X - 28f, labelY), FontSize.Text3, new Color(255, 240, 170));
+        float textWidth = MeasureJapaneseText(label, FontSize.Text4);
+        float labelX = Math.Clamp(pos.X - textWidth * 0.5f, containerBox.X + 46f, containerBox.Right - textWidth - 8f);
+        float labelY = Math.Clamp(offsetBelow ? pos.Y + 7f : pos.Y - 17f, containerBox.Y + 44f, containerBox.Bottom - 26f);
+        DrawJapaneseText(label, new Vector2(labelX, labelY), FontSize.Text4, new Color(255, 240, 170));
     }
 
     /// <summary>
