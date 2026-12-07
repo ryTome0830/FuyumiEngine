@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using FuyumiEngine.Physics;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -69,24 +70,32 @@ public partial class FuyumiSimulator : Game
     bool _isMouseExhaling;
     bool _isExhaling;
 
-    MouseState _prevMouseState;
+    UiPointerState _prevPointerState;
     KeyboardState _prevKeyState;
+    readonly ConcurrentQueue<Action> _gameThreadActions = new();
 
     public FuyumiSimulator()
     {
         _graphics = new(this)
         {
-            PreferredBackBufferWidth = DefaultWindowWidth,
-            PreferredBackBufferHeight = DefaultWindowHeight,
             SynchronizeWithVerticalRetrace = true,
             HardwareModeSwitch = false
         };
 
+#if !ANDROID
+        _graphics.PreferredBackBufferWidth = DefaultWindowWidth;
+        _graphics.PreferredBackBufferHeight = DefaultWindowHeight;
         // 非アクティブ時は約10FPS相当までスリープを伸ばす
+#endif
         InactiveSleepTime = TimeSpan.FromMilliseconds(100);
 
+#if ANDROID
+        Window.AllowUserResizing = false;
+        IsMouseVisible = false;
+#else
         Window.AllowUserResizing = true;
         IsMouseVisible = true;
+#endif
         Window.Title = "Fuyumi Simulator";
     }
 
@@ -104,6 +113,11 @@ public partial class FuyumiSimulator : Game
 
     protected override void Update(GameTime gameTime)
     {
+        while (_gameThreadActions.TryDequeue(out Action action))
+        {
+            action();
+        }
+
         if (!IsActive)
         {
             _isMouseExhaling = false;
@@ -113,7 +127,7 @@ public partial class FuyumiSimulator : Game
         }
 
         float dt = MathF.Min(0.05f, (float)gameTime.ElapsedGameTime.TotalSeconds);
-        MouseState mouseState = Mouse.GetState();
+        UiPointerState pointerState = GetPointerInputState();
         KeyboardState keyState = Keyboard.GetState();
 
         if (!IsTextInputActive && keyState.IsKeyDown(Keys.F11) && _prevKeyState.IsKeyUp(Keys.F11))
@@ -123,10 +137,10 @@ public partial class FuyumiSimulator : Game
 
         int screenW = GraphicsDevice.Viewport.Width;
         int screenH = GraphicsDevice.Viewport.Height;
-        UiLayout layout = ComputeUiLayout(screenW, screenH);
+        UiLayout layout = ComputeUiLayout((int)(screenW / UiScale), (int)(screenH / UiScale));
 
         ApplyUiLayout(in layout);
-        UpdateUiControls(mouseState, in layout);
+        UpdateUiControls(pointerState, in layout);
 
         _env = new(_ambientTempC, _ambientHumPct);
         _currentBreath = new(
@@ -160,9 +174,14 @@ public partial class FuyumiSimulator : Game
 
         FuyumiSolver.StepPuffs(in _env, in _currentBreath, _puffs.AsSpan(), dt);
 
-        _prevMouseState = mouseState;
+        _prevPointerState = pointerState;
         _prevKeyState = keyState;
         base.Update(gameTime);
+    }
+
+    internal void PostToGameThread(Action action)
+    {
+        _gameThreadActions.Enqueue(action);
     }
 
     void ToggleFullScreen()
@@ -265,8 +284,8 @@ public partial class FuyumiSimulator : Game
     protected override void Draw(GameTime gameTime)
     {
 
-        int screenW = GraphicsDevice.Viewport.Width;
-        int screenH = GraphicsDevice.Viewport.Height;
+        int screenW = (int)(GraphicsDevice.Viewport.Width / UiScale);
+        int screenH = (int)(GraphicsDevice.Viewport.Height / UiScale);
         if (screenW <= 0 || screenH <= 0)
         {
             base.Draw(gameTime);
@@ -279,7 +298,13 @@ public partial class FuyumiSimulator : Game
 
         UiLayout layout = ComputeUiLayout(screenW, screenH);
 
-        _spriteBatch.Begin(SpriteSortMode.Deferred, BlendState.AlphaBlend, SamplerState.LinearClamp, null, null);
+        _spriteBatch.Begin(
+            SpriteSortMode.Deferred,
+            BlendState.AlphaBlend,
+            SamplerState.LinearClamp,
+            null,
+            null,
+            transformMatrix: Matrix.CreateScale(UiScale));
 
         DrawDistanceGrid(in layout);
         DrawTheoreticalPlumeGuide(in layout);

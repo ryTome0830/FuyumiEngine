@@ -7,7 +7,7 @@
     <PublishReadyToRun>false</PublishReadyToRun>
     <TieredCompilation>false</TieredCompilation>
     <RootNamespace>FuyumiEngine</RootNamespace>
-    <Version>2.0.0</Version>
+    <Version>2.2.1</Version>
   </PropertyGroup>
 
   <!-- MonoGame -->
@@ -46,12 +46,16 @@
     <_TargetPlatform Condition="$(RuntimeIdentifier.StartsWith('osx-'))">macos</_TargetPlatform>
     <_TargetPlatform Condition="'$(_TargetPlatform)' == ''">$(RuntimeIdentifier.Substring(0, $(RuntimeIdentifier.IndexOf('-'))))</_TargetPlatform>
 
+    <_RawArch>$(RuntimeIdentifier.Substring($(RuntimeIdentifier.LastIndexOf('-'))))</_RawArch>
+    <_TargetArch>$(_RawArch.Replace('-', ''))</_TargetArch>
+
     <!-- 単一ファイル・自己完結出力 -->
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
 
-    <!-- 出力先フォルダ -->
+    <!-- 実行ファイル名と出力先フォルダ -->
+    <AssemblyName>FuyumiEngine-$(_TargetPlatform)-$(_TargetArch)</AssemblyName>
     <PublishDir>publish/$(_TargetPlatform)/FuyumiEngine_$(Version)/</PublishDir>
   </PropertyGroup>
 </Project>

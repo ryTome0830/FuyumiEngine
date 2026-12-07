@@ -8,6 +8,9 @@ using FuyumiEngine.Physics;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Microsoft.Xna.Framework.Input;
+#if ANDROID
+using Microsoft.Xna.Framework.Input.Touch;
+#endif
 using FontSize = FuyumiEngine.Config.FontSize;
 
 
@@ -84,6 +87,13 @@ public partial class FuyumiSimulator
         int LeftContentX,
         int LeftContentWidth);
 
+    readonly record struct UiPointerState(
+        int X,
+        int Y,
+        bool IsLeftDown,
+        int ScrollWheelValue,
+        bool IsTouch);
+
     readonly record struct WeatherPreset(
         string Name,
         string Summary,
@@ -155,6 +165,16 @@ public partial class FuyumiSimulator
     readonly List<CustomPreset> _customPresets = new();
     string _activeCustomPresetName = string.Empty;
     float _customScrollOffset;
+    float _leftPanelScrollOffset;
+    bool _leftPanelTouchCandidate;
+    bool _isScrollingLeftPanel;
+    int _leftPanelTouchStartY;
+    float _leftPanelScrollStartOffset;
+    bool _customListTouchCandidate;
+    bool _isScrollingCustomList;
+    int _customListTouchStartY;
+    float _customListScrollStartOffset;
+    bool _ignoreNextTouchClick;
 
     UiButton _addPresetButton = null!;
     RasterizerState _scissorRasterizer = null!;
@@ -171,8 +191,58 @@ public partial class FuyumiSimulator
 
     bool IsTextInputActive => _isNamingPreset || _editingSlider != null;
 
+#if ANDROID
+    public static float UiScale { get; set; } = 1f;
+#else
+    const float UiScale = 1f;
+#endif
+
+    public Action<string, bool, Action<string>, Action> RequestMobileTextInput { get; set; } =
+        static (_, _, _, _) => { };
+
     static string CustomPresetFilePath =>
+#if ANDROID
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Personal), "fuyumi_custom_presets.json");
+#else
         Path.Combine(AppContext.BaseDirectory, "fuyumi_custom_presets.json");
+#endif
+
+    UiPointerState GetPointerInputState()
+    {
+#if ANDROID
+        TouchCollection touches = TouchPanel.GetState();
+        foreach (TouchLocation touch in touches)
+        {
+            if (touch.State is TouchLocationState.Pressed or TouchLocationState.Moved)
+            {
+                return new(
+                    (int)(touch.Position.X / UiScale),
+                    (int)(touch.Position.Y / UiScale),
+                    true,
+                    0,
+                    true);
+            }
+        }
+
+        foreach (TouchLocation touch in touches)
+        {
+            if (touch.State == TouchLocationState.Released)
+            {
+                return new(
+                    (int)(touch.Position.X / UiScale),
+                    (int)(touch.Position.Y / UiScale),
+                    false,
+                    0,
+                    true);
+            }
+        }
+
+        return new(_prevPointerState.X, _prevPointerState.Y, false, 0, true);
+#else
+        MouseState mouse = Mouse.GetState();
+        return new(mouse.X, mouse.Y, mouse.LeftButton == ButtonState.Pressed, mouse.ScrollWheelValue, false);
+#endif
+    }
 
     UiSlider _velocitySlider = null!;
     UiSlider _diameterSlider = null!;
@@ -197,7 +267,34 @@ public partial class FuyumiSimulator
         {
             s.IsDragging = false;
         }
+#if ANDROID
+        RequestMobileSliderInput();
+#endif
     }
+
+#if ANDROID
+    void RequestMobileSliderInput()
+    {
+        RequestMobileTextInput(
+            _sliderInputBuffer,
+            true,
+            value => PostToGameThread(() =>
+            {
+                if (_editingSlider == null)
+                {
+                    return;
+                }
+
+                _sliderInputBuffer = value;
+                _sliderInputReplaceOnFirstChar = false;
+                if (!CommitSliderInput())
+                {
+                    RequestMobileSliderInput();
+                }
+            }),
+            () => PostToGameThread(() => _editingSlider = null));
+    }
+#endif
 
     bool CommitSliderInput()
     {
@@ -219,28 +316,40 @@ public partial class FuyumiSimulator
         return true;
     }
 
-    static UiLayout ComputeUiLayout(int screenW, int screenH)
+    UiLayout ComputeUiLayout(int screenW, int screenH)
     {
-        Rectangle leftPanel = new(
-            UiMetrics.OuterMargin,
-            UiMetrics.OuterMargin,
-            UiMetrics.LeftPanelWidth,
-            screenH - UiMetrics.OuterMargin * 2);
-
-        int rightW = Math.Clamp(
+        int leftPanelWidth;
+        int rightPanelWidth;
+#if ANDROID
+        leftPanelWidth = Math.Clamp((int)(screenW * 0.28f), 220, UiMetrics.LeftPanelWidth);
+        rightPanelWidth = Math.Clamp((int)(screenW * 0.30f), 220, UiMetrics.RightPanelMaxWidth);
+#else
+        leftPanelWidth = UiMetrics.LeftPanelWidth;
+        rightPanelWidth = Math.Clamp(
             (int)(screenW * UiMetrics.RightPanelWidthRatio),
             UiMetrics.RightPanelMinWidth,
             UiMetrics.RightPanelMaxWidth);
+#endif
+
+        Rectangle leftPanel = new(
+            UiMetrics.OuterMargin,
+            UiMetrics.OuterMargin,
+            leftPanelWidth,
+            screenH - UiMetrics.OuterMargin * 2);
 
         Rectangle rightPanel = new(
-            screenW - UiMetrics.OuterMargin - rightW,
+            screenW - UiMetrics.OuterMargin - rightPanelWidth,
             UiMetrics.OuterMargin,
-            rightW,
+            rightPanelWidth,
             screenH - UiMetrics.OuterMargin * 2);
 
         int centerLeft = leftPanel.Right + UiMetrics.PanelGap;
         int centerRight = rightPanel.Left - UiMetrics.PanelGap;
+#if ANDROID
+        int centerW = Math.Max(180, centerRight - centerLeft);
+#else
         int centerW = Math.Max(220, centerRight - centerLeft);
+#endif
 
         Rectangle topBanner = new(
             centerLeft,
@@ -278,7 +387,11 @@ public partial class FuyumiSimulator
 
         int fullScreenY = leftPanel.Bottom - UiMetrics.LeftInnerPadding - UiMetrics.FullScreenButtonHeight;
         int customListH = Math.Max(52, fullScreenY - 8 - UiMetrics.CustomListStartY);
-        Rectangle customListRect = new(leftContentX, UiMetrics.CustomListStartY, leftContentW, customListH);
+        Rectangle customListRect = new(
+            leftContentX,
+            UiMetrics.CustomListStartY - (int)_leftPanelScrollOffset,
+            leftContentW,
+            customListH);
 
         return new UiLayout(
             leftPanel,
@@ -314,6 +427,10 @@ public partial class FuyumiSimulator
             "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
             "/usr/share/fonts/opentype/noto/NotoSansJP-Regular.ttf",
             "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf"
+#if ANDROID
+            , "/system/fonts/NotoSansCJK-Regular.ttc"
+            , "/system/fonts/NotoSansJP-Regular.otf"
+#endif
         ];
 
         foreach (string path in fontCandidates)
@@ -401,7 +518,9 @@ public partial class FuyumiSimulator
             string.Empty,
             () => _graphics.IsFullScreen,
             ToggleFullScreen);
+#if !ANDROID
         _buttons.Add(_fullScreenButton);
+#endif
 
         _sliders.Clear();
 
@@ -443,7 +562,9 @@ public partial class FuyumiSimulator
         _scissorRasterizer = new RasterizerState { ScissorTestEnable = true };
         LoadCustomPresetsFromDisk();
 
-        UiLayout initialLayout = ComputeUiLayout(GraphicsDevice.Viewport.Width, GraphicsDevice.Viewport.Height);
+        UiLayout initialLayout = ComputeUiLayout(
+            (int)(GraphicsDevice.Viewport.Width / UiScale),
+            (int)(GraphicsDevice.Viewport.Height / UiScale));
         ApplyUiLayout(in initialLayout);
     }
 
@@ -453,15 +574,16 @@ public partial class FuyumiSimulator
         int fullW = layout.LeftContentWidth;
         int gapX = UiMetrics.ButtonGapX;
         int halfW = (fullW - gapX) / 2;
+        int scrollY = -(int)_leftPanelScrollOffset;
 
-        _exhaleHoldButton.Bounds = new Rectangle(x, UiMetrics.ExhaleButtonY, fullW, UiMetrics.ExhaleButtonHeight);
-        _haaButton.Bounds = new Rectangle(x, UiMetrics.ModeButtonY, halfW, UiMetrics.ModeButtonHeight);
-        _fuuButton.Bounds = new Rectangle(x + halfW + gapX, UiMetrics.ModeButtonY, halfW, UiMetrics.ModeButtonHeight);
-        _autoRepeatButton.Bounds = new Rectangle(x, UiMetrics.AutoButtonY, fullW, UiMetrics.AutoButtonHeight);
-        _addPresetButton.Bounds = new Rectangle(x + fullW - 34, UiMetrics.CustomSectionHeaderY - 3, 34, 22);
+        _exhaleHoldButton.Bounds = new Rectangle(x, UiMetrics.ExhaleButtonY + scrollY, fullW, UiMetrics.ExhaleButtonHeight);
+        _haaButton.Bounds = new Rectangle(x, UiMetrics.ModeButtonY + scrollY, halfW, UiMetrics.ModeButtonHeight);
+        _fuuButton.Bounds = new Rectangle(x + halfW + gapX, UiMetrics.ModeButtonY + scrollY, halfW, UiMetrics.ModeButtonHeight);
+        _autoRepeatButton.Bounds = new Rectangle(x, UiMetrics.AutoButtonY + scrollY, fullW, UiMetrics.AutoButtonHeight);
+        _addPresetButton.Bounds = new Rectangle(x + fullW - 34, UiMetrics.CustomSectionHeaderY - 3 + scrollY, 34, 22);
 
-        _velocitySlider.TrackRect = new Rectangle(x, UiMetrics.VelocitySliderY, fullW, UiMetrics.SliderHeight);
-        _diameterSlider.TrackRect = new Rectangle(x, UiMetrics.DiameterSliderY, fullW, UiMetrics.SliderHeight);
+        _velocitySlider.TrackRect = new Rectangle(x, UiMetrics.VelocitySliderY + scrollY, fullW, UiMetrics.SliderHeight);
+        _diameterSlider.TrackRect = new Rectangle(x, UiMetrics.DiameterSliderY + scrollY, fullW, UiMetrics.SliderHeight);
 
         for (int i = 0; i < _weatherPresetButtons.Count; i++)
         {
@@ -469,13 +591,13 @@ public partial class FuyumiSimulator
             int row = i / 2;
             _weatherPresetButtons[i].Bounds = new Rectangle(
                 x + col * (halfW + gapX),
-                UiMetrics.PresetGridStartY + row * (UiMetrics.PresetButtonHeight + UiMetrics.PresetButtonGapY),
+                UiMetrics.PresetGridStartY + row * (UiMetrics.PresetButtonHeight + UiMetrics.PresetButtonGapY) + scrollY,
                 halfW,
                 UiMetrics.PresetButtonHeight);
         }
 
-        _tempSlider.TrackRect = new Rectangle(x, UiMetrics.TempSliderY, fullW, UiMetrics.SliderHeight);
-        _humSlider.TrackRect = new Rectangle(x, UiMetrics.HumSliderY, fullW, UiMetrics.SliderHeight);
+        _tempSlider.TrackRect = new Rectangle(x, UiMetrics.TempSliderY + scrollY, fullW, UiMetrics.SliderHeight);
+        _humSlider.TrackRect = new Rectangle(x, UiMetrics.HumSliderY + scrollY, fullW, UiMetrics.SliderHeight);
 
         foreach (UiSlider slider in _sliders)
         {
@@ -487,8 +609,12 @@ public partial class FuyumiSimulator
                 20);
         }
 
+#if ANDROID
+        _fullScreenButton.Bounds = Rectangle.Empty;
+#else
         int fullScreenY = layout.LeftPanelRect.Bottom - UiMetrics.LeftInnerPadding - UiMetrics.FullScreenButtonHeight;
         _fullScreenButton.Bounds = new Rectangle(x, fullScreenY, fullW, UiMetrics.FullScreenButtonHeight);
+#endif
     }
 
     void ApplyWeatherPreset(WeatherPreset preset)
@@ -504,6 +630,17 @@ public partial class FuyumiSimulator
         _namingBuffer = string.Empty;
         _isMouseExhaling = false;
         CancelUiInteractions();
+#if ANDROID
+        RequestMobileTextInput(
+            string.Empty,
+            false,
+            name => PostToGameThread(() =>
+            {
+                _namingBuffer = name;
+                ConfirmSaveCustomPreset();
+            }),
+            () => PostToGameThread(() => _isNamingPreset = false));
+#endif
     }
 
     void OnWindowTextInput(object sender, TextInputEventArgs e)
@@ -701,17 +838,25 @@ public partial class FuyumiSimulator
         return MathF.Max(0f, totalHeight - visibleHeight);
     }
 
-    void UpdateUiControls(MouseState mouse, in UiLayout layout)
+    static int GetLeftPanelMaxScroll(in UiLayout layout)
     {
-        bool leftPressed = mouse.LeftButton == ButtonState.Pressed && _prevMouseState.LeftButton == ButtonState.Released;
-        bool leftDown = mouse.LeftButton == ButtonState.Pressed;
-        Point cursor = new(mouse.X, mouse.Y);
+        int contentBottom = UiMetrics.CustomListStartY + layout.CustomListRect.Height;
+        int visibleBottom = layout.LeftPanelRect.Bottom - UiMetrics.LeftInnerPadding;
+        return Math.Max(0, contentBottom - visibleBottom);
+    }
+
+    void UpdateUiControls(UiPointerState pointer, in UiLayout layout)
+    {
+        bool leftPressed = pointer.IsLeftDown && !_prevPointerState.IsLeftDown;
+        bool leftReleased = !pointer.IsLeftDown && _prevPointerState.IsLeftDown;
+        bool leftDown = pointer.IsLeftDown;
+        Point cursor = new(pointer.X, pointer.Y);
 
         // 名前入力ダイアログ表示中はダイアログ操作のみ受け付ける
         if (_isNamingPreset)
         {
             _isMouseExhaling = false;
-            if (leftPressed)
+            if (!pointer.IsTouch && leftPressed)
             {
                 if (_modalSaveRect.Contains(cursor))
                 {
@@ -725,6 +870,90 @@ public partial class FuyumiSimulator
             return;
         }
 
+        Rectangle listRect = layout.CustomListRect;
+        Rectangle visibleListRect = Rectangle.Intersect(listRect, layout.LeftPanelRect);
+        float maxScroll = GetCustomListMaxScroll(listRect.Height);
+        _customScrollOffset = Math.Clamp(_customScrollOffset, 0f, maxScroll);
+        int maxPanelScroll = GetLeftPanelMaxScroll(in layout);
+        _leftPanelScrollOffset = Math.Clamp(_leftPanelScrollOffset, 0f, maxPanelScroll);
+
+        if (pointer.IsTouch && leftPressed)
+        {
+            _ignoreNextTouchClick = false;
+            _leftPanelTouchCandidate = false;
+            _customListTouchCandidate = false;
+            _isScrollingLeftPanel = false;
+            _isScrollingCustomList = false;
+
+            if (visibleListRect.Contains(cursor))
+            {
+                _customListTouchCandidate = true;
+                _customListTouchStartY = pointer.Y;
+                _customListScrollStartOffset = _customScrollOffset;
+            }
+            else if (layout.LeftPanelRect.Contains(cursor))
+            {
+                bool onSlider = false;
+                foreach (UiSlider slider in _sliders)
+                {
+                    Rectangle hitArea = new(
+                        slider.TrackRect.X - 8,
+                        slider.TrackRect.Y - 6,
+                        slider.TrackRect.Width + 16,
+                        slider.TrackRect.Height + 16);
+                    if (slider.ValueHitRect.Contains(cursor) || hitArea.Contains(cursor))
+                    {
+                        onSlider = true;
+                        break;
+                    }
+                }
+
+                if (!onSlider)
+                {
+                    _leftPanelTouchCandidate = true;
+                    _leftPanelTouchStartY = pointer.Y;
+                    _leftPanelScrollStartOffset = _leftPanelScrollOffset;
+                }
+            }
+        }
+
+        if (pointer.IsTouch && leftDown)
+        {
+            if (_leftPanelTouchCandidate)
+            {
+                int dragDistance = pointer.Y - _leftPanelTouchStartY;
+                if (!_isScrollingLeftPanel && Math.Abs(dragDistance) >= 8)
+                {
+                    _isScrollingLeftPanel = true;
+                    _ignoreNextTouchClick = true;
+                }
+                if (_isScrollingLeftPanel)
+                {
+                    _leftPanelScrollOffset = Math.Clamp(_leftPanelScrollStartOffset - dragDistance, 0f, maxPanelScroll);
+                }
+            }
+            else if (_customListTouchCandidate)
+            {
+                int dragDistance = pointer.Y - _customListTouchStartY;
+                if (!_isScrollingCustomList && Math.Abs(dragDistance) >= 8)
+                {
+                    _isScrollingCustomList = true;
+                    _ignoreNextTouchClick = true;
+                }
+                if (_isScrollingCustomList)
+                {
+                    _customScrollOffset = Math.Clamp(_customListScrollStartOffset - dragDistance, 0f, maxScroll);
+                }
+            }
+        }
+
+        bool click = pointer.IsTouch ? leftReleased : leftPressed;
+        if (pointer.IsTouch && click && _ignoreNextTouchClick)
+        {
+            click = false;
+            _ignoreNextTouchClick = false;
+        }
+
         if (leftPressed && _editingSlider != null && !_editingSlider.ValueHitRect.Contains(cursor) && !CommitSliderInput())
         {
             return;
@@ -734,7 +963,7 @@ public partial class FuyumiSimulator
         bool holdingStage = leftDown && layout.StageRect.Contains(cursor);
         _isMouseExhaling = holdingExhaleBtn || holdingStage;
 
-        if (leftPressed)
+        if (click)
         {
             foreach (UiButton btn in _buttons)
             {
@@ -772,7 +1001,7 @@ public partial class FuyumiSimulator
 
             if (slider.IsDragging)
             {
-                float ratio = Math.Clamp((mouse.X - slider.TrackRect.X) / (float)slider.TrackRect.Width, 0f, 1f);
+                float ratio = Math.Clamp((pointer.X - slider.TrackRect.X) / (float)slider.TrackRect.Width, 0f, 1f);
                 float newVal = MathHelper.Lerp(slider.Min, slider.Max, ratio);
                 slider.Setter(newVal);
                 _activeCustomPresetName = string.Empty;
@@ -780,19 +1009,15 @@ public partial class FuyumiSimulator
         }
 
         // カスタムプリセット領域のホイールスクロール＆クリック判定
-        Rectangle listRect = layout.CustomListRect;
-        float maxScroll = GetCustomListMaxScroll(listRect.Height);
-        _customScrollOffset = Math.Clamp(_customScrollOffset, 0f, maxScroll);
-
-        if (listRect.Contains(cursor))
+        if (visibleListRect.Contains(cursor))
         {
-            int wheelDelta = mouse.ScrollWheelValue - _prevMouseState.ScrollWheelValue;
+            int wheelDelta = pointer.ScrollWheelValue - _prevPointerState.ScrollWheelValue;
             if (wheelDelta != 0)
             {
                 _customScrollOffset = Math.Clamp(_customScrollOffset - wheelDelta * 0.25f, 0f, maxScroll);
             }
 
-            if (leftPressed)
+            if (click)
             {
                 int itemWidth = listRect.Width - (maxScroll > 0f ? UiMetrics.CustomScrollbarWidth + 4 : 0);
                 for (int i = 0; i < _customPresets.Count; i++)
@@ -822,6 +1047,14 @@ public partial class FuyumiSimulator
                 }
             }
         }
+
+        if (leftReleased)
+        {
+            _leftPanelTouchCandidate = false;
+            _customListTouchCandidate = false;
+            _isScrollingLeftPanel = false;
+            _isScrollingCustomList = false;
+        }
     }
 
     void DrawAllUiPanels(in UiLayout layout, in PlumeMetrics metrics)
@@ -833,22 +1066,25 @@ public partial class FuyumiSimulator
 
         if (_isNamingPreset)
         {
+#if !ANDROID
             DrawPresetNamingModal();
+#endif
         }
     }
 
     void DrawCustomPresetList(in UiLayout layout)
     {
         Rectangle listRect = layout.CustomListRect;
-        _spriteBatch.Draw(_pixelTexture, listRect, new Color(16, 22, 36, 200));
-        DrawRectOutline(listRect, 1f, new Color(75, 105, 145, 100));
+        Rectangle visibleListRect = Rectangle.Intersect(listRect, layout.LeftPanelRect);
+        _spriteBatch.Draw(_pixelTexture, visibleListRect, new Color(16, 22, 36, 200));
+        DrawRectOutline(visibleListRect, 1f, new Color(75, 105, 145, 100));
 
         if (_customPresets.Count == 0)
         {
             DrawFittedText(
                 "右上の「+」で現在の状態を保存",
-                new Vector2(listRect.X + 10f, listRect.Y + (listRect.Height - 16f) * 0.5f),
-                listRect.Width - 20f,
+                new Vector2(visibleListRect.X + 10f, visibleListRect.Y + (visibleListRect.Height - 16f) * 0.5f),
+                visibleListRect.Width - 20f,
                 FontSize.Text4,
                 new Color(145, 165, 195));
             return;
@@ -858,19 +1094,29 @@ public partial class FuyumiSimulator
         _spriteBatch.End();
 
         Rectangle prevScissor = GraphicsDevice.ScissorRectangle;
-        Rectangle clippedScissor = Rectangle.Intersect(listRect, GraphicsDevice.Viewport.Bounds);
-        GraphicsDevice.ScissorRectangle = clippedScissor;
+        Rectangle logicalViewport = new(
+            0,
+            0,
+            (int)(GraphicsDevice.Viewport.Width / UiScale),
+            (int)(GraphicsDevice.Viewport.Height / UiScale));
+        Rectangle clippedScissor = Rectangle.Intersect(
+            Rectangle.Intersect(listRect, layout.LeftPanelRect),
+            logicalViewport);
+        GraphicsDevice.ScissorRectangle = ToDeviceRectangle(clippedScissor);
 
         _spriteBatch.Begin(
             SpriteSortMode.Deferred,
             BlendState.AlphaBlend,
             SamplerState.LinearClamp,
             null,
-            _scissorRasterizer);
+            _scissorRasterizer,
+            transformMatrix: Matrix.CreateScale(UiScale));
 
-        MouseState mouse = Mouse.GetState();
-        Point cursor = new(mouse.X, mouse.Y);
-        bool cursorInList = !_isNamingPreset && listRect.Contains(cursor);
+        UiPointerState pointer = GetPointerInputState();
+        Point cursor = new(pointer.X, pointer.Y);
+        bool cursorInList = !_isNamingPreset &&
+            (!pointer.IsTouch || pointer.IsLeftDown) &&
+            Rectangle.Intersect(listRect, layout.LeftPanelRect).Contains(cursor);
 
         float maxScroll = GetCustomListMaxScroll(listRect.Height);
         int itemWidth = listRect.Width - (maxScroll > 0f ? UiMetrics.CustomScrollbarWidth + 6 : 4);
@@ -940,13 +1186,19 @@ public partial class FuyumiSimulator
         GraphicsDevice.ScissorRectangle = prevScissor;
 
         // 通常の SpriteBatch 状態に復帰
-        _spriteBatch.Begin(SpriteSortMode.Deferred, BlendState.AlphaBlend, SamplerState.LinearClamp, null, null);
+        _spriteBatch.Begin(
+            SpriteSortMode.Deferred,
+            BlendState.AlphaBlend,
+            SamplerState.LinearClamp,
+            null,
+            null,
+            transformMatrix: Matrix.CreateScale(UiScale));
     }
 
     void DrawPresetNamingModal()
     {
-        int screenW = GraphicsDevice.Viewport.Width;
-        int screenH = GraphicsDevice.Viewport.Height;
+        int screenW = (int)(GraphicsDevice.Viewport.Width / UiScale);
+        int screenH = (int)(GraphicsDevice.Viewport.Height / UiScale);
 
         // 背景暗幕
         _spriteBatch.Draw(_pixelTexture, new Rectangle(0, 0, screenW, screenH), new Color(5, 8, 15, 180));
@@ -977,8 +1229,8 @@ public partial class FuyumiSimulator
         DrawFittedText(displayText, new Vector2(inputRect.X + 10f, inputRect.Y + 8f), inputRect.Width - 20f, FontSize.Text3, textColor);
 
         // 保存・キャンセルボタン
-        MouseState mouse = Mouse.GetState();
-        Point cursor = new(mouse.X, mouse.Y);
+        UiPointerState pointer = GetPointerInputState();
+        Point cursor = new(pointer.X, pointer.Y);
 
         int btnW = (boxW - 48) / 2;
         _modalCancelRect = new Rectangle(box.X + 18, box.Y + 122, btnW, 36);
@@ -1002,21 +1254,39 @@ public partial class FuyumiSimulator
         _spriteBatch.Draw(_pixelTexture, panel, new Color(11, 16, 28, 228));
         DrawRectOutline(panel, 1.5f, new Color(100, 145, 195, 110));
 
+        _spriteBatch.End();
+        Rectangle prevScissor = GraphicsDevice.ScissorRectangle;
+        GraphicsDevice.ScissorRectangle = ToDeviceRectangle(Rectangle.Intersect(
+            panel,
+            new Rectangle(
+                0,
+                0,
+                (int)(GraphicsDevice.Viewport.Width / UiScale),
+                (int)(GraphicsDevice.Viewport.Height / UiScale))));
+        _spriteBatch.Begin(
+            SpriteSortMode.Deferred,
+            BlendState.AlphaBlend,
+            SamplerState.LinearClamp,
+            null,
+            _scissorRasterizer,
+            transformMatrix: Matrix.CreateScale(UiScale));
+
         float x = layout.LeftContentX;
         float contentW = layout.LeftContentWidth;
+        float scrollY = _leftPanelScrollOffset;
 
-        DrawFittedText("冬味シミュレーター", new Vector2(x, UiMetrics.TitleY), contentW, FontSize.Text1, Color.White);
-        DrawJapaneseText("■ 呼吸コントロール", new Vector2(x, UiMetrics.BreathSectionHeaderY), FontSize.Text2, new Color(185, 205, 230));
-        DrawJapaneseText("■ 気象プリセット", new Vector2(x, UiMetrics.WeatherSectionHeaderY), FontSize.Text2, new Color(185, 205, 230));
-        DrawJapaneseText("■ カスタムプリセット", new Vector2(x, UiMetrics.CustomSectionHeaderY), FontSize.Text2, new Color(185, 205, 230));
+        DrawFittedText("冬味シミュレーター", new Vector2(x, UiMetrics.TitleY - scrollY), contentW, FontSize.Text1, Color.White);
+        DrawJapaneseText("■ 呼吸コントロール", new Vector2(x, UiMetrics.BreathSectionHeaderY - scrollY), FontSize.Text2, new Color(185, 205, 230));
+        DrawJapaneseText("■ 気象プリセット", new Vector2(x, UiMetrics.WeatherSectionHeaderY - scrollY), FontSize.Text2, new Color(185, 205, 230));
+        DrawJapaneseText("■ カスタムプリセット", new Vector2(x, UiMetrics.CustomSectionHeaderY - scrollY), FontSize.Text2, new Color(185, 205, 230));
         
-        MouseState mouse = Mouse.GetState();
-        Point cursor = new(mouse.X, mouse.Y);
+        UiPointerState pointer = GetPointerInputState();
+        Point cursor = new(pointer.X, pointer.Y);
 
         foreach (UiButton btn in _buttons)
         {
             bool selected = btn.IsSelected();
-            bool hovered = btn.Bounds.Contains(cursor);
+            bool hovered = (!pointer.IsTouch || pointer.IsLeftDown) && btn.Bounds.Contains(cursor);
 
             Color fill = selected
                 ? (btn.IsHoldAction ? new Color(40, 145, 195, 245) : new Color(35, 115, 175, 235))
@@ -1046,7 +1316,7 @@ public partial class FuyumiSimulator
             float val = slider.Getter();
             float ratio = Math.Clamp((val - slider.Min) / (slider.Max - slider.Min), 0f, 1f);
             bool isEditing = _editingSlider == slider;
-            bool isValHovered = !_isNamingPreset && slider.ValueHitRect.Contains(cursor);
+            bool isValHovered = !_isNamingPreset && (!pointer.IsTouch || pointer.IsLeftDown) && slider.ValueHitRect.Contains(cursor);
 
             DrawJapaneseText(slider.Label, new Vector2(slider.TrackRect.X, slider.TrackRect.Y - 20f), FontSize.Text3, new Color(220, 232, 248));
 
@@ -1098,6 +1368,16 @@ public partial class FuyumiSimulator
             Rectangle knobRect = new(knobX, slider.TrackRect.Y - 4, 12, slider.TrackRect.Height + 8);
             _spriteBatch.Draw(_pixelTexture, knobRect, slider.IsDragging ? Color.White : new Color(210, 245, 255));
         }
+
+        _spriteBatch.End();
+        GraphicsDevice.ScissorRectangle = prevScissor;
+        _spriteBatch.Begin(
+            SpriteSortMode.Deferred,
+            BlendState.AlphaBlend,
+            SamplerState.LinearClamp,
+            null,
+            null,
+            transformMatrix: Matrix.CreateScale(UiScale));
     }
 
     void DrawTopCenterStatusBanner(Rectangle banner, in PlumeMetrics metrics)
@@ -1541,6 +1821,16 @@ public partial class FuyumiSimulator
         DrawLine(new Vector2(rect.Right, rect.Top), new Vector2(rect.Right, rect.Bottom), thickness, color);
         DrawLine(new Vector2(rect.Right, rect.Bottom), new Vector2(rect.Left, rect.Bottom), thickness, color);
         DrawLine(new Vector2(rect.Left, rect.Bottom), new Vector2(rect.Left, rect.Top), thickness, color);
+    }
+
+    static Rectangle ToDeviceRectangle(Rectangle rectangle)
+    {
+        float scale = MathF.Max(0.01f, UiScale);
+        int left = (int)MathF.Floor(rectangle.Left * scale);
+        int top = (int)MathF.Floor(rectangle.Top * scale);
+        int right = (int)MathF.Ceiling(rectangle.Right * scale);
+        int bottom = (int)MathF.Ceiling(rectangle.Bottom * scale);
+        return new Rectangle(left, top, right - left, bottom - top);
     }
 
     void DrawLine(Vector2 start, Vector2 end, float thickness, Color color)
