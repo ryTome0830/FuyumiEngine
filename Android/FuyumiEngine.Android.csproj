@@ -16,6 +16,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Content\Fonts\NotoSansJP-Thin.ttf">
+      <LogicalName>Fonts.NotoSansJP-Thin.ttf</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Include="..\Config.cs" Link="Config.cs" />
     <Compile Include="..\FuyumiSimulator.cs" Link="FuyumiSimulator.cs" />
     <Compile Include="..\FuyumiSimulator.UI.cs" Link="FuyumiSimulator.UI.cs" />

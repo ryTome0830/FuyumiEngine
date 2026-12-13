@@ -27,6 +27,9 @@
     <EmbeddedResource Include="Icon.bmp">
       <LogicalName>Icon.bmp</LogicalName>
     </EmbeddedResource>
+    <EmbeddedResource Include="Content\Fonts\NotoSansJP-Thin.ttf">
+      <LogicalName>Fonts.NotoSansJP-Thin.ttf</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
   
   <!-- パッケージ -->

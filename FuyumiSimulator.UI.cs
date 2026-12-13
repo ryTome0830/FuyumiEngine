@@ -411,47 +411,12 @@ public partial class FuyumiSimulator
     {
         _fontSystem = new();
 
-        string localFontDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Microsoft",
-            "Windows",
-            "Fonts");
-
-        string[] fontCandidates =
-        [
-            @"C:\Windows\Fonts\BIZ-UDGothicR.ttf",
-            @"C:\Windows\Fonts\UDDigiKyokashoN-R.ttf",
-            @"C:\Windows\Fonts\yumin.ttf",
-            Path.Combine(localFontDir, "NotoSansJP-Regular.ttf"),
-            Path.Combine(localFontDir, "BIZ-UDGothicR.ttf"),
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-            "/usr/share/fonts/opentype/noto/NotoSansJP-Regular.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf"
-#if ANDROID
-            , "/system/fonts/NotoSansCJK-Regular.ttc"
-            , "/system/fonts/NotoSansJP-Regular.otf"
-#endif
-        ];
-
-        foreach (string path in fontCandidates)
-        {
-            if (!File.Exists(path))
-            {
-                continue;
-            }
-
-            try
-            {
-                _fontSystem.AddFont(File.ReadAllBytes(path));
-                return;
-            }
-            catch
-            {
-                // 未対応フォーマットの場合は次の候補へフォールバック
-            }
-        }
-
-        throw new FileNotFoundException("対応する日本語 .ttf フォントが見つかりませんでした。");
+        using Stream fontStream = typeof(FuyumiSimulator).Assembly.GetManifestResourceStream(
+            "Fonts.NotoSansJP-Thin.ttf")
+            ?? throw new FileNotFoundException("同梱された日本語フォントが見つかりません。");
+        using MemoryStream fontData = new();
+        fontStream.CopyTo(fontData);
+        _fontSystem.AddFont(fontData.ToArray());
     }
 
     void InitializeUiControls()
